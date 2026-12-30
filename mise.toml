@@ -1,0 +1,14 @@
+[tools]
+python = "3.12.10"
+uv = "0.14.0"
+ruff = "0.17.8"
+
+[tasks.build]
+run = "docker build -t octoconv-tabular:local ."
+
+[tasks.lint]
+run = "ruff check src tests"
+
+[tasks.test]
+run = "uv run --no-project --with-requirements requirements.txt --with jsonschema python -m unittest discover -s tests -v"
+env = { PYTHONPATH = "src" }
