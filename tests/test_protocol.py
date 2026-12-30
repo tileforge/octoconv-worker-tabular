@@ -188,3 +188,64 @@ class ProtocolTests(unittest.TestCase):
             ),
             4,
         )
+
+
+class RecoveryTests(unittest.TestCase):
+    def test_retry_same_long_pull_after_timeout_and_503(self):
+        run = client.Run()
+        with (
+            patch.object(
+                client,
+                "post_json",
+                side_effect=[
+                    TimeoutError(),
+                    client.ProtocolError(503, "busy"),
+                    {"assignments": []},
+                ],
+            ) as post,
+            patch("time.sleep"),
+        ):
+            self.assertEqual(
+                client.next_pull("core", None, "session", "token", 1, 120, run),
+                {"assignments": []},
+            )
+            self.assertEqual(post.call_count, 3)
+            for c in post.call_args_list:
+                self.assertGreater(c.kwargs["timeout"], 120)
+                self.assertEqual(c.args[3], post.call_args_list[0].args[3])
+
+    def test_failure_after_deadline_is_terminal(self):
+        flag = client.StopFlag()
+        flag.deadline = time.time() - 60
+        run = client.Run()
+        run.flag, run.assignment = flag, assignment()
+        with patch.object(client, "post_json", return_value={}) as post:
+            client.fail(
+                "core", None, "token", run.assignment, run, flag, "timeout", "timeout"
+            )
+            self.assertEqual(flag.outcome, "failed")
+            self.assertGreater(post.call_args.kwargs["deadline"], time.time())
+            self.assertLessEqual(post.call_args.kwargs["timeout"], 5)
+            client.apply_control(run, "core", None, "token", {"terminate": True})
+            self.assertEqual(post.call_count, 1)
+
+    def test_transient_progress_and_permanent_error(self):
+        run, flag = client.Run(), client.StopFlag()
+        flag.deadline = time.time() + 10
+        with (
+            patch.object(
+                client, "post_json", side_effect=[client.ProtocolError(503, "busy"), {}]
+            ) as post,
+            patch("time.sleep"),
+        ):
+            client.post_attempt(
+                "core", None, "token", assignment(), run, flag, "/progress", {}
+            )
+            self.assertEqual(post.call_count, 2)
+        with (
+            patch.object(
+                client, "post_json", side_effect=client.ProtocolError(403, "forbidden")
+            ),
+            self.assertRaises(client.ProtocolError),
+        ):
+            client.next_pull("core", None, "session", "token", 1, 30, run)

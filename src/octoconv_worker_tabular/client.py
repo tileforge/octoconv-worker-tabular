@@ -278,7 +278,7 @@ def renew_loop(core, ctx, token, assignment, lease_seconds, run, flag, done):
     stop = threading.Event()
 
     def expire():
-        while not stop.is_set():
+        while not stop.is_set() and not done.is_set():
             with state_lock:
                 until = state["until"]
             if until is None:
@@ -287,13 +287,25 @@ def renew_loop(core, ctx, token, assignment, lease_seconds, run, flag, done):
             delay = (until - datetime.now(UTC)).total_seconds()
             if delay > 0 and stop.wait(delay):
                 return
+            # Commit expiry under the renewal lock. Do I/O only after
+            # releasing both locks so a slow peer cannot block control.
             with state_lock:
                 until = state["until"]
-            if stop.is_set() or until is None or datetime.now(UTC) < until:
-                continue
-            track_stop(
-                run, flag, "lease_lost", core, ctx, token, assignment, "lease_lost"
-            )
+                if (
+                    stop.is_set()
+                    or done.is_set()
+                    or until is None
+                    or datetime.now(UTC) < until
+                ):
+                    continue
+                with run.lock:
+                    if not flag.claim("lease_lost"):
+                        return
+                    run.pending_stops += 1
+            try:
+                post_stopped(core, ctx, token, assignment, "lease_lost")
+            finally:
+                finish_stop(run)
             return
 
     watcher = threading.Thread(target=expire, daemon=True)
@@ -431,6 +443,39 @@ def heartbeat_loop(core, ctx, session, token, run, stop, interval):
             return
 
 
+def transient(exc):
+    return isinstance(exc, OSError) or (
+        isinstance(exc, ProtocolError)
+        and (exc.status in (408, 429) or 500 <= exc.status < 600)
+    )
+
+
+def next_pull(core, ctx, session, token, free_slots, wait, run):
+    # A lost response may already have reserved a job. Keep the request
+    # id stable so Core can return its recorded response.
+    body = pull_request(str(uuid.uuid4()), free_slots, wait)
+    delay = 0.25
+    while not run.terminated:
+        try:
+            return post_json(
+                core,
+                ctx,
+                "/worker/v1/sessions/" + session + "/pull",
+                body,
+                token,
+                timeout=max(60, wait + 10),
+                cancelled=lambda: run.terminated,
+            )
+        except (OSError, ProtocolError) as exc:
+            if not transient(exc):
+                raise
+            if run.terminated or run.draining:
+                break
+            time.sleep(delay)
+            delay = min(5, delay * 2)
+    return {}
+
+
 def serve(core, ctx, worker_id, manifest_sha, free_slots=1, *, file_ctx=None):
     hello = post_json(
         core,
@@ -475,14 +520,7 @@ def serve(core, ctx, worker_id, manifest_sha, free_slots=1, *, file_ctx=None):
             if run.draining:
                 delete_session(core, ctx, session, token)
                 return None
-            pull = post_json(
-                core,
-                ctx,
-                "/worker/v1/sessions/" + session + "/pull",
-                pull_request(str(uuid.uuid4()), free_slots, wait),
-                token,
-                cancelled=lambda: run.terminated,
-            )
+            pull = next_pull(core, ctx, session, token, free_slots, wait, run)
             control = pull.get("control") or {}
             assignments = pull.get("assignments") or []
             if not assignments:
@@ -721,7 +759,6 @@ def finish_assignment(
         )
         if result is None:
             return None
-        flag.claim("complete")
         return result
     finally:
         done.set()
@@ -734,30 +771,45 @@ def finish_assignment(
 
 
 def post_attempt(core, ctx, token, assignment, run, flag, path, body):
-    try:
-        return post_json(
-            core,
-            ctx,
-            path,
-            body,
-            token,
-            assignment.get("attempt_token", ""),
-            deadline=flag.deadline,
-            cancelled=flag.stopped,
-        )
-    except OSError:
-        if flag.outcome:
-            return None
-        raise
-    except ProtocolError as err:
-        if flag.outcome:
-            return None
-        if err.code == "attempt_not_active":
-            track_stop(
-                run, flag, "lease_lost", core, ctx, token, assignment, "lease_lost"
+    # Permit a short terminal report even after the engine deadline.
+    failed = path.endswith("/fail")
+    deadline = time.time() + 5 if failed else flag.deadline
+    delay = 0.25
+    while not flag.outcome:
+        try:
+            reply = post_json(
+                core,
+                ctx,
+                path,
+                body,
+                token,
+                assignment.get("attempt_token", ""),
+                timeout=5 if failed else 60,
+                deadline=deadline,
+                cancelled=flag.stopped,
             )
-            return None
-        raise
+            if failed:
+                flag.claim("failed")
+            elif path.endswith("/complete"):
+                flag.claim("complete")
+            return reply
+        except (OSError, ProtocolError) as err:
+            if flag.outcome:
+                return None
+            if isinstance(err, ProtocolError) and err.code == "attempt_not_active":
+                track_stop(
+                    run, flag, "lease_lost", core, ctx, token, assignment, "lease_lost"
+                )
+                return None
+            if not transient(err):
+                raise
+            if deadline is None or deadline - time.time() <= delay:
+                if not failed and not path.endswith("/complete"):
+                    fail(core, ctx, token, assignment, run, flag, "timeout", "deadline")
+                return None
+            time.sleep(delay)
+            delay = min(delay * 2, 2)
+    return None
 
 
 def fail(core, ctx, token, assignment, run, flag, engine_code, message):
@@ -784,4 +836,13 @@ def main():
     # Signed file URLs use the installation CA and no worker certificate.
     # Core alone requires mutual TLS 1.3.
     file_ctx = ssl.create_default_context(cafile=config["CLIENT_CA"] or None)
-    serve(core, ctx, worker_id, digest, file_ctx=file_ctx)
+    delay = 1
+    while True:
+        try:
+            serve(core, ctx, worker_id, digest, file_ctx=file_ctx)
+            return
+        except (OSError, ProtocolError) as exc:
+            if not transient(exc):
+                raise
+            time.sleep(delay)
+            delay = min(30, delay * 2)

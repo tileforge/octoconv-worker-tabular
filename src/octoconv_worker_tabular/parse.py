@@ -173,8 +173,6 @@ def read_xlsx(path, opts):
         )
         try:
             ws = book[opts["sheet"]] if "sheet" in opts else book.worksheets[0]
-            if (ws.max_column or 0) > MAX_COLUMNS or (ws.max_row or 0) > MAX_ROWS + 1:
-                raise ValueError("sheet too large")
             # Some producers emit an incorrect dimension tag.
             ws.reset_dimensions()
             records = ws.iter_rows()
@@ -184,14 +182,22 @@ def read_xlsx(path, opts):
             names = headers(first)
 
             def values():
-                for row in records:
-                    if len(row) > MAX_COLUMNS or any(
-                        c.value is not None for c in row[len(names) :]
-                    ):
+                pending = 0
+                for i, row in enumerate(records, 1):
+                    # A distant formatted cell must not determine table width.
+                    # Still bound how many worksheet rows can be visited.
+                    if i > MAX_ROWS:
+                        raise ValueError("sheet too large")
+                    if any(c.value is not None for c in row[len(names) :]):
                         raise ValueError("missing header")
-                    yield [excel_value(c) for c in row[: len(names)]] + [None] * max(
-                        0, len(names) - len(row)
-                    )
+                    values = [excel_value(c) for c in row[: len(names)]]
+                    if all(v is None for v in values):
+                        pending += 1
+                        continue
+                    for _ in range(pending):
+                        yield [None] * len(names)
+                    pending = 0
+                    yield values + [None] * max(0, len(names) - len(values))
 
             return collect(names, values())
         finally:
@@ -266,7 +272,7 @@ def write_xlsx(path, names, rows):
             )
         ):
             v = str(v)
-        if isinstance(v, (dt.datetime, dt.time)) and v.tzinfo:
+        if isinstance(v, (dt.datetime, dt.time)) and (v.tzinfo or v.microsecond % 1000):
             v = v.isoformat()
         if isinstance(v, str):
             if len(v.encode("utf-16-le")) > 2 * MAX_TEXT:

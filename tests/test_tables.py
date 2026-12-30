@@ -128,3 +128,42 @@ class Tables(unittest.TestCase):
                 "json",
                 {"sheet": "missing"},
             )
+
+    def test_stale_dimensions_and_trailing_styles(self):
+        import zipfile
+
+        book = openpyxl.Workbook()
+        sh = book.active
+        sh.append(["id"])
+        sh.append(["00123"])
+        sh["A4"] = "00024"
+        sh["B6"].number_format = "00000"
+        sh["KZ4"].number_format = "00000"
+        source = self.root / "styled.xlsx"
+        book.save(source)
+        xlsx = self.root / "a.xlsx"
+        with zipfile.ZipFile(source) as z, zipfile.ZipFile(xlsx, "w") as edited:
+            for name in z.namelist():
+                body = z.read(name)
+                if name.endswith("sheet1.xml"):
+                    body = body.replace(b"A1:KZ6", b"A1:XFD1048576")
+                edited.writestr(name, body)
+        out = self.root / "styled.json"
+        transform(xlsx, out, "xlsx", "json", {})
+        self.assertEqual(
+            json.loads(out.read_bytes()),
+            [{"id": "00123"}, {"id": None}, {"id": "00024"}],
+        )
+
+    def test_submillisecond_timestamps_survive_excel(self):
+        from datetime import datetime, time
+
+        value = datetime(2025, 1, 2, 3, 4, 5, 123456)
+        tm = time(3, 4, 5, 234567)
+        src = self.root / "a.parquet"
+        pq.write_table(pa.table({"timestamp": [value], "time": [tm]}), src)
+        out = self.root / "times.xlsx"
+        transform(src, out, "parquet", "xlsx", {})
+        sheet = openpyxl.load_workbook(out).active
+        self.assertEqual(sheet["A2"].value, value.isoformat())
+        self.assertEqual(sheet["B2"].value, tm.isoformat())
