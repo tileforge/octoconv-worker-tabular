@@ -189,7 +189,7 @@ def read_xlsx(path, opts):
                         c.value is not None for c in row[len(names) :]
                     ):
                         raise ValueError("missing header")
-                    yield [excel_value(c) for c in row] + [None] * max(
+                    yield [excel_value(c) for c in row[: len(names)]] + [None] * max(
                         0, len(names) - len(row)
                     )
 

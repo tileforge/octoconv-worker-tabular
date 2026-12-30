@@ -83,6 +83,22 @@ class Tables(unittest.TestCase):
             [{"id": "1234567890123456", "field": "two,\nlines", "blank": None}],
         )
 
+    def test_styled_trailing_cells(self):
+        src = self.root / "a.xlsx"
+        out = self.root / "out.json"
+        book = openpyxl.Workbook()
+        sheet = book.active
+        sheet.append(["SKU"])
+        sheet.append(["00123"])
+        sheet["B2"].number_format = "00000"
+        book.save(src)
+        transform(src, out, "xlsx", "json", {})
+        self.assertEqual(json.loads(out.read_bytes()), [{"SKU": "00123"}])
+        sheet["B2"] = 45
+        book.save(src)
+        with self.assertRaises(ValueError):
+            transform(src, out, "xlsx", "json", {})
+
     def test_bad_input(self):
         for data in (
             '[{"x":1,"x":2}]',
