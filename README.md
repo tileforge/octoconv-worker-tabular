@@ -1,20 +1,81 @@
-# OctoConv Tabular
+# 🐙 OctoConv Tabular Worker
 
-Convert one table between CSV, XLSX, JSON and Parquet over Worker Protocol v2.
-The worker runs locally and uses the document quota in OctoConv Core.
+<a name="octoconv-tabular"></a>Convert a single table between CSV, XLSX, JSON and Parquet. Turn a parts
+list into JSON or export a named worksheet to a compressed Parquet file.
 
-## Use with Standalone
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/readme/hero-mobile.svg">
+    <img src="assets/readme/hero.svg" width="100%"
+         alt="Two CSV rows become JSON objects with numeric quantities for three bolts and six nuts.">
+  </picture>
+</p>
 
-Enable the optional `tabular` profile and check `operations.tabular.document.pairs`
-in `GET /v1/formats`. Choose a different output format from the input.
+[Quick start](#quick-start) · [Formats](#formats-and-options) · [Limits](#limits-and-isolation) ·
+[Worker setup](#use-with-standalone) · [Manifest](schema/manifest-tabular.json)
+
+## Quick start
+
+### Use with Standalone
+
+**Run the worker** on a Linux host or VM with Landlock ABI 3 or newer and seccomp.
+From the root of a fresh [OctoConv Standalone](https://github.com/tileforge/octoconv/blob/main/deploy/standalone/README.md) checkout, run
 
 ```sh
-curl -H "Authorization: ApiKey $OCTOCONV_API_KEY" \
-  -F operation=tabular -F target=parquet -F file=@orders.xlsx \
-  -F 'opts={"sheet":"Orders"}' "$OCTOCONV_URL/v1/jobs"
+./octoconv install --profiles tabular
 ```
 
-Use the returned job ID with `GET /v1/jobs/{id}` and download its result.
+For an existing installation, add `tabular` to `COMPOSE_PROFILES` in
+`deploy/standalone/.env`. Keep the existing profiles and settings, then run
+`docker compose up -d --build` from `deploy/standalone`.
+
+The worker runs locally over [Worker Protocol v2](https://github.com/tileforge/octoconv/blob/main/docs/WORKER-PROTOCOL.md) and shares the document quota.
+Check `operations.tabular.document.pairs` in `GET /v1/formats`.
+
+**Convert CSV to JSON.** Start in an empty directory.
+Use Bash, curl and a [client key](https://github.com/tileforge/octoconv/blob/main/deploy/standalone/README.md#client-access).
+
+```bash
+printf 'part,qty\nBolt,3\nNut,6\n' > parts.csv
+API=http://127.0.0.1:8090
+read -rs -p 'OctoConv API key ' OCTOCONV_API_KEY
+printf 'Authorization: ApiKey %s\n' "$OCTOCONV_API_KEY" |
+  curl -q --noproxy 127.0.0.1 -fsS "$API/v1/jobs" -H @- \
+  -F operation=tabular -F target=json -F file=@parts.csv
+```
+
+Enter the `job_id` from the response to [check the job](https://github.com/tileforge/octoconv/blob/main/docs/API.md#table-conversion).
+
+```bash
+read -r -p 'Job ID ' JOB_ID
+printf 'Authorization: ApiKey %s\n' "$OCTOCONV_API_KEY" |
+  curl -q --noproxy 127.0.0.1 -fsS "$API/v1/jobs/$JOB_ID" -H @-
+```
+
+Repeat the status request while the job is `queued` or `active`. If it
+fails, check `error_code`. When it is `done`, open `download_url` with the
+[installation CA](https://github.com/tileforge/octoconv/blob/main/deploy/standalone/README.md#client-access).
+Keep the signed link private and send the API key only to Core.
+
+**Expected result** — The two quantities are numbers in the JSON array.
+
+```json
+[{"part":"Bolt","qty":3},{"part":"Nut","qty":6}]
+```
+
+## Formats and options
+
+Choose any of the other three formats as the target. To export the `Orders`
+worksheet in `orders.xlsx` as Parquet, reuse the API address and key from
+[Quick start](#quick-start). Supply an exact worksheet name of 1–31 characters.
+
+```bash
+printf 'Authorization: ApiKey %s\n' "$OCTOCONV_API_KEY" |
+  curl -q --noproxy 127.0.0.1 -fsS "$API/v1/jobs" -H @- \
+  -F operation=tabular -F target=parquet -F file=@orders.xlsx \
+  -F 'opts={"sheet":"Orders"}'
+```
+
 The original upload follows the installation's normal retention policy.
 
 | Format | Input and output rules |
@@ -34,8 +95,10 @@ formula prefixes in CSV text are escaped with an apostrophe.
 ## Limits and isolation
 
 Each attempt accepts up to 16 MiB and returns up to 32 MiB. Tables may have
-up to 100,000 data rows, 256 columns and 1,000,000 data cells. Oversized
-workbooks, invalid headers and unsupported values fail the job.
+up to 100,000 data rows, 256 columns and 1,000,000 data cells. Text values are
+limited to 32,767 characters each. Oversized workbooks, invalid headers
+and unsupported values fail the job.
+
 The parser runs as a separate Linux process with a private temporary
 directory, Landlock, seccomp, resource limits and no protocol credentials.
 The client reuses the OctoConv DocParse worker's protocol and isolation code.
@@ -44,3 +107,7 @@ The client reuses the OctoConv DocParse worker's protocol and isolation code.
 
 Run `mise run test` for the format and protocol suite, `mise run lint` for Ruff,
 and `mise run build` to build the Linux container.
+
+## License
+
+This repository does not specify a project license.
